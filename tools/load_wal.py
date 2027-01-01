@@ -17,10 +17,19 @@ installs; the final comparison is a multiset of the record payloads.
 At the end the script also checks `PRAGMA journal_mode` (must be `wal`) and
 `PRAGMA integrity_check` (must be `ok`) on both installs.
 
+The oracle gets a second stock-SQLite process writing concurrently.  Turso's
+legacy WAL mode holds an exclusive database-file lock for the lifetime of its
+process, so a stock-SQLite connection cannot open the same file while the
+server is running (COMPATIBILITY D26).  For the port, `--port-writer-mode api`
+runs the equivalent writer through `POST /api/sql` (using another pooled Turso
+connection in the same process); the final WAL/integrity checks still run via
+the normal API.
+
 Usage:
     tools/load_wal.py --oracle-base http://127.0.0.1:18122 \
                       --port-base   http://127.0.0.1:18123 \
-                      [--workers 8] [--ops 30] [--seed 20261029]
+                      [--workers 8] [--ops 30] [--seed 20261029] \
+                      [--port-writer-mode sqlite|api|none]
 
 Exit status: 0 when all checks pass, 1 otherwise.
 """
@@ -80,6 +89,50 @@ def wal_writer(db_path: str, label: str, stop: threading.Event,
             time.sleep(0.005)
     finally:
         conn.close()
+
+
+def api_wal_writer(base: str, token: str, label: str, stop: threading.Event,
+                   errors: list[str]):
+    """In-process writer for Turso (separate pooled connection via /api/sql)."""
+    try:
+        status, data, _, transport = pragma(
+            base, token,
+            "CREATE TABLE IF NOT EXISTS wal_probe "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+        if status != 200:
+            errors.append(
+                f"{label} api wal writer setup: status {status} "
+                f"{transport or str(data)[:300]}")
+            return
+    except Exception as err:
+        errors.append(f"{label} api wal writer setup: {err}")
+        return
+    step = 0
+    while not stop.is_set():
+        try:
+            query = (
+                f"INSERT INTO wal_probe (v) VALUES ('{label}-{step}'); "
+                "DELETE FROM wal_probe WHERE id <= "
+                "(SELECT MAX(id) - 100 FROM wal_probe)")
+            status, data, _, transport = pragma(base, token, query)
+            if status != 200:
+                errors.append(
+                    f"{label} api wal writer: status {status} "
+                    f"{transport or str(data)[:300]}")
+                return
+            if step % 10 == 0:
+                status, data, _, transport = pragma(
+                    base, token, "PRAGMA wal_checkpoint(PASSIVE)")
+                if status != 200:
+                    errors.append(
+                        f"{label} api wal writer checkpoint: status {status} "
+                        f"{transport or str(data)[:300]}")
+                    return
+        except Exception as err:
+            errors.append(f"{label} api wal writer: {err}")
+            return
+        step += 1
+        time.sleep(0.005)
 
 
 def request(base: str, method: str, path: str, *, token: str | None = None,
@@ -325,6 +378,10 @@ def main() -> int:
                     help="oracle pb_data directory for the external WAL writer")
     ap.add_argument("--port-dir",
                     help="port pb_data directory for the external WAL writer")
+    ap.add_argument("--port-writer-mode", choices=["sqlite", "api", "none"],
+                    default="sqlite",
+                    help="how the port's concurrent WAL writer runs "
+                         "(Turso uses 'api'; stock SQLite uses 'sqlite')")
     args = ap.parse_args()
 
     print("setting up oracle ...")
@@ -344,20 +401,38 @@ def main() -> int:
     latencies = {"oracle": [], "port": []}
     stop_writers = threading.Event()
     writers: list[threading.Thread] = []
-    if args.oracle_dir and args.port_dir:
-        for label, directory in (("oracle", args.oracle_dir),
-                                 ("port", args.port_dir)):
-            thread = threading.Thread(
-                target=wal_writer,
-                args=(f"{directory.rstrip('/')}/data.db", label,
-                      stop_writers, errors),
-                daemon=True,
-            )
-            thread.start()
-            writers.append(thread)
-        print("external WAL writers running (second sqlite connection each)")
+    if args.oracle_dir:
+        thread = threading.Thread(
+            target=wal_writer,
+            args=(f"{args.oracle_dir.rstrip('/')}/data.db", "oracle",
+                  stop_writers, errors),
+            daemon=True,
+        )
+        thread.start()
+        writers.append(thread)
+    if args.port_writer_mode == "sqlite" and args.port_dir:
+        thread = threading.Thread(
+            target=wal_writer,
+            args=(f"{args.port_dir.rstrip('/')}/data.db", "port",
+                  stop_writers, errors),
+            daemon=True,
+        )
+        thread.start()
+        writers.append(thread)
+    elif args.port_writer_mode == "api":
+        thread = threading.Thread(
+            target=api_wal_writer,
+            args=(args.port_base, token_p, "port", stop_writers, errors),
+            daemon=True,
+        )
+        thread.start()
+        writers.append(thread)
+    if writers:
+        print(f"concurrent writers running (oracle="
+              f"{'sqlite' if args.oracle_dir else 'none'}, "
+              f"port={args.port_writer_mode})")
     else:
-        print("external WAL writers skipped (pass --oracle-dir/--port-dir)")
+        print("concurrent writers skipped (pass --oracle-dir/--port-dir)")
 
     print(f"running {args.workers} workers x {args.ops} mirrored operations ...")
     started = time.monotonic()

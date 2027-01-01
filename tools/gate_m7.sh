@@ -6,8 +6,10 @@
 #   1. filter fuzz   — 420 differential filter expressions
 #   2. sort fuzz     — 165 differential sort expressions
 #   3. rules audit   — 26 rule-engine visibility cases
-#   4. load/WAL      — 8 workers x 40 mirrored ops plus a second SQLite
-#                      connection per install, then journal_mode/integrity_check
+#   4. load/WAL      — 8 workers x 40 mirrored ops plus a concurrent writer
+#                      per install (oracle: external SQLite connection; port:
+#                      API writer because of Turso's legacy single-process WAL
+#                      lock, COMPATIBILITY D26), then journal_mode/integrity_check
 #   5. M3 gate       — the full scenario/at-rest/drop-in gate
 #   6. cargo test    — unit tests
 #
@@ -115,7 +117,7 @@ run_tool "load + WAL (8 workers x 40 ops)" \
     --oracle-base "http://127.0.0.1:$GO_PORT" \
     --port-base "http://127.0.0.1:$RS_PORT" \
     --oracle-dir "$GO_DIR" --port-dir "$RS_DIR" \
-    --workers 8 --ops 40
+    --port-writer-mode api --workers 8 --ops 40
 
 stop "$GO_PORT"
 stop "$RS_PORT"

@@ -10,6 +10,8 @@ import re
 import sqlite3
 import sys
 
+from sql_schema import schema_map
+
 SECRET = re.compile(r'"(secret)":"[A-Za-z0-9]{50}"')
 
 failures = 0
@@ -31,10 +33,12 @@ def report(name, ok, detail=""):
 def schema(path):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        return db.execute(
-            "select type, name, sql from sqlite_master "
-            "where name not like 'sqlite_stat%' order by type, name"
-        ).fetchall()
+        mapping = schema_map(db)
+        # Match the original (type, name, sql) ordering.
+        return sorted(
+            ((kind, name, definition) for name, (kind, _tbl, definition) in mapping.items()),
+            key=lambda item: (item[0], item[1]),
+        )
     finally:
         db.close()
 

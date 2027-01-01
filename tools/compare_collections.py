@@ -11,13 +11,16 @@ Normalization is deliberately minimal and explicit:
   * `_clone_XXXX` field ids (view collections, not produced yet)
 
 Everything else — including the key order inside `options` — must match
-byte for byte.
+byte for byte; DDL text is compared structurally/with normalized tokens
+(see `sql_schema.py` and COMPATIBILITY D25).
 """
 
 import json
 import re
 import sqlite3
 import sys
+
+from sql_schema import schema_map
 
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}Z")
 SECRET = re.compile(r"\b[A-Za-z0-9]{50}\b")
@@ -78,13 +81,7 @@ def load(path):
             "created": created,
             "updated": updated,
         }
-    schema = {
-        name: (kind, table, normalize(sql))
-        for kind, name, table, sql in conn.execute(
-            "select type, name, tbl_name, sql from sqlite_master"
-            " where name not like 'sqlite_%' order by name"
-        )
-    }
+    schema = schema_map(conn, exclude_pattern="sqlite_%", normalizer=normalize)
     return rows, schema
 
 

@@ -1255,18 +1255,53 @@ struct BuildCtx<'a> {
     simple: Option<SimpleMode>,
 }
 
+/// Flatten a same-operator `AND`/`OR` chain and emit it as a balanced binary
+/// SQL group. Go joins the chain flat (SQLite allows deep expressions), but
+/// Turso rejects expression trees deeper than 100 and its recursive parser can
+/// overflow the stack on ~100 nested parentheses. Balanced grouping keeps the
+/// chain shallow (log2(200) ≈ 8) while preserving `AND`/`OR` associativity.
+fn collect_join_parts<'a>(expr: &'a Expr, is_and: bool, out: &mut Vec<&'a Expr>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match (is_and, cur) {
+            (true, Expr::And(a, b)) | (false, Expr::Or(a, b)) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            _ => out.push(cur),
+        }
+    }
+}
+
+fn build_balanced_join(
+    parts: &[&Expr],
+    op: &str,
+    ctx: &mut BuildCtx<'_>,
+) -> Result<String, ParseError> {
+    if parts.len() == 1 {
+        return build_expr(parts[0], ctx);
+    }
+    let mid = parts.len() / 2;
+    let left = build_balanced_join(&parts[..mid], op, ctx)?;
+    let right = build_balanced_join(&parts[mid..], op, ctx)?;
+    Ok(format!("({left}{op}{right})"))
+}
+
+fn build_join_expr(
+    expr: &Expr,
+    is_and: bool,
+    ctx: &mut BuildCtx<'_>,
+) -> Result<String, ParseError> {
+    let mut parts = Vec::new();
+    collect_join_parts(expr, is_and, &mut parts);
+    let op = if is_and { " AND " } else { " OR " };
+    build_balanced_join(&parts, op, ctx)
+}
+
 fn build_expr(expr: &Expr, ctx: &mut BuildCtx<'_>) -> Result<String, ParseError> {
     match expr {
-        Expr::Or(a, b) => {
-            let la = build_expr(a, ctx)?;
-            let lb = build_expr(b, ctx)?;
-            Ok(format!("({} OR {})", la, lb))
-        }
-        Expr::And(a, b) => {
-            let la = build_expr(a, ctx)?;
-            let lb = build_expr(b, ctx)?;
-            Ok(format!("({} AND {})", la, lb))
-        }
+        Expr::Or(..) => build_join_expr(expr, false, ctx),
+        Expr::And(..) => build_join_expr(expr, true, ctx),
         Expr::Not(e) => {
             let inner = build_expr(e, ctx)?;
             Ok(format!("NOT ({})", inner))
@@ -2462,7 +2497,10 @@ mod relation_path_tests {
             .iter()
             .map(|v| match v {
                 serde_json::Value::String(s) => s.clone().into(),
-                serde_json::Value::Number(n) => n.as_i64().unwrap().into(),
+                serde_json::Value::Number(n) => match n.as_i64() {
+                    Some(v) => v.into(),
+                    None => rusqlite::types::Value::Real(n.as_f64().unwrap()),
+                },
                 serde_json::Value::Bool(b) => (*b as i64).into(),
                 serde_json::Value::Null => rusqlite::types::Value::Null,
                 other => other.to_string().into(),
@@ -2583,5 +2621,60 @@ mod relation_path_tests {
         assert_eq!(count(r#"siswa.siswa.id = "s1""#), 1);
         assert_eq!(count(r#"siswa.siswa.nama = "Budi""#), 1);
         assert_eq!(count(r#"siswa.siswa.nama != "Budi""#), 1);
+    }
+}
+
+#[cfg(test)]
+mod long_filter_tests {
+    use super::*;
+
+    fn assert_executes(filter: &str) {
+        let expr = parse_limited(filter).unwrap();
+        let sf = build_sql(&expr, &[]).unwrap();
+        let params: Vec<rusqlite::types::Value> = sf
+            .params
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.clone().into(),
+                serde_json::Value::Number(n) => match n.as_i64() {
+                    Some(v) => v.into(),
+                    None => rusqlite::types::Value::Real(n.as_f64().unwrap()),
+                },
+                serde_json::Value::Bool(b) => (*b as i64).into(),
+                serde_json::Value::Null => rusqlite::types::Value::Null,
+                other => other.to_string().into(),
+            })
+            .collect();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let value: i64 = conn
+            .query_row(
+                &format!("SELECT 1 WHERE {}", sf.sql),
+                rusqlite::params_from_iter(params),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, 1);
+    }
+
+    #[test]
+    fn long_and_or_chains_stay_within_turso_expression_depth() {
+        // The oracle accepts up to 200 expressions. Turso rejects SQL
+        // expression trees deeper than 100, so long flat AND/OR chains must be
+        // emitted as balanced binary groups instead of left-nested/parenthesized
+        // or single flat chains that the parser folds into depth ~200.
+        let and_filter = vec!["1 = 1"; 199].join(" && ");
+        assert_executes(&and_filter);
+
+        let mut mixed = String::from("1 = 1");
+        for i in 1..99 {
+            mixed.push_str(if i % 2 == 0 { " && 1 = 1" } else { " || 1 = 1" });
+        }
+        assert_executes(&mixed);
+
+        let or_chains = (0..99)
+            .map(|i| format!("(1 = 1 && {i} = {i})"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        assert_executes(&or_chains);
     }
 }
